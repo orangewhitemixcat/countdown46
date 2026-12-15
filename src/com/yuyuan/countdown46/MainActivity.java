@@ -285,7 +285,7 @@ public class MainActivity extends Activity {
         osdSecondsView.setText(String.valueOf(totalSeconds));
         osdSecondsView.setTextSize(150);
         osdSecondsView.setTypeface(Typeface.DEFAULT_BOLD);
-        osdSecondsView.setTextColor(Color.rgb(249, 115, 22));
+        osdSecondsView.setTextColor(Color.WHITE);
         osdSecondsView.setGravity(Gravity.CENTER);
         osdSecondsView.setPadding(dp(48), dp(32), dp(48), dp(32));
         osdSecondsView.setOnClickListener(v -> exitOsdMode());
@@ -306,7 +306,8 @@ public class MainActivity extends Activity {
 
     private void setSecondsColor(int color) {
         secondsView.setTextColor(color);
-        if (osdSecondsView != null) osdSecondsView.setTextColor(color);
+        // OSD 數字固定白色，不跟主畫面變色
+        if (osdSecondsView != null) osdSecondsView.setTextColor(Color.WHITE);
     }
 
     private void enterOsdMode() {
