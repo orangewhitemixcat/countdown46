@@ -2,13 +2,23 @@
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 set -euo pipefail
 cd "$(dirname "$0")"
+# CI (GitHub Actions): JAVA_HOME / ANDROID_HOME are provided by the workflow.
+# Local: fall back to the toolchain under ~/workspace/android-toolchain.
 TC="$HOME/workspace/android-toolchain"
-export JAVA_HOME="$TC/jdk"
-export PATH="$JAVA_HOME/bin:$PATH"
-SDK="$TC/sdk"
+if [ -z "${JAVA_HOME:-}" ] && [ -d "$TC/jdk" ]; then
+  export JAVA_HOME="$TC/jdk"
+  export PATH="$JAVA_HOME/bin:$PATH"
+fi
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$TC/sdk}}"
 BT="$SDK/build-tools/34.0.0"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
-OUT="$HOME/workspace/your_files/countdown46/Countdown46v19.apk"
+if [ -z "${OUT:-}" ]; then
+  if [ -d "$TC" ]; then
+    OUT="$HOME/workspace/your_files/countdown46/Countdown46v19.apk"
+  else
+    OUT="$PWD/Countdown46.apk"
+  fi
+fi
 mkdir -p build/gen build/classes build/dex "$(dirname "$OUT")"
 
 "$BT/aapt2" compile --dir res -o build/res.zip
