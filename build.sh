@@ -14,7 +14,7 @@ BT="$SDK/build-tools/34.0.0"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
 if [ -z "${OUT:-}" ]; then
   if [ -d "$TC" ]; then
-    OUT="$HOME/workspace/your_files/countdown46/Countdown46v19.apk"
+    OUT="$HOME/workspace/your_files/countdown46/Countdown46v112.apk"
   else
     OUT="$PWD/Countdown46.apk"
   fi
