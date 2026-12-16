@@ -2,25 +2,16 @@ package com.yuyuan.countdown46;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
-import android.app.PendingIntent;
-import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.media.AudioManager;
-import android.media.ToneGenerator;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.os.VibrationEffect;
-import android.os.Vibrator;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
@@ -42,10 +33,6 @@ import android.widget.Toast;
 
 public class MainActivity extends Activity {
     private static final int DEFAULT_SECONDS = 46;
-    private static final int NOTIFICATION_COUNT = 6;
-    private static final long NOTIFICATION_INTERVAL_MS = 500L;
-    private static final String CHANNEL_ID = "countdown46_done";
-    private static final int NOTIFICATION_ID = 4600;
     private static final int REQ_NOTIFICATION = 4601;
     private static final String PREFS_NAME = "countdown46";
     private static final String KEY_SECONDS = "seconds";
@@ -64,56 +51,15 @@ public class MainActivity extends Activity {
 
     private int totalSeconds = DEFAULT_SECONDS;
     private long totalMs = DEFAULT_SECONDS * 1000L;
-    private long endAtElapsed = 0L;
-    private int alertCount = 0;
-    private int cycleCount = 0;
-    private boolean running = false;
-    private boolean alerting = false;
-    private ToneGenerator toneGenerator;
-    private Vibrator vibrator;
 
-    private final Runnable tick = new Runnable() {
+    // The countdown itself runs in TimerService (foreground service +
+    // wake lock) so it keeps timing with the screen off. This runnable
+    // only redraws the UI from the service state while we are visible.
+    private final Runnable uiTick = new Runnable() {
         @Override
         public void run() {
-            if (!running) return;
-            long remaining = endAtElapsed - SystemClock.elapsedRealtime();
-            if (remaining <= 0) {
-                finishCountdown();
-                return;
-            }
-            updateDisplay(remaining);
+            syncUi();
             handler.postDelayed(this, 100L);
-        }
-    };
-
-    private final Runnable notificationLoop = new Runnable() {
-        @Override
-        public void run() {
-            if (!alerting) return;
-            alertCount++;
-            showNotification(alertCount);
-            beepOnce();
-            vibrateOnce();
-            if (alertCount < NOTIFICATION_COUNT) {
-                handler.postDelayed(this, NOTIFICATION_INTERVAL_MS);
-            } else {
-                // After the 6th notification, wait one interval,
-                // then automatically start the next countdown.
-                handler.postDelayed(restartAfterAlert, NOTIFICATION_INTERVAL_MS);
-            }
-        }
-    };
-
-    private final Runnable restartAfterAlert = new Runnable() {
-        @Override
-        public void run() {
-            if (!alerting) return;
-            stopAlert();
-            int seconds = parseInputSeconds();
-            if (seconds < 0) seconds = totalSeconds;
-            cycleCount++;
-            if (cycleView != null) cycleView.setText("循環次數：" + cycleCount);
-            startWithSeconds(seconds);
         }
     };
 
@@ -122,14 +68,22 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         int savedSeconds = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .getInt(KEY_SECONDS, DEFAULT_SECONDS);
-        if (savedSeconds >= 1 && savedSeconds <= 999) {
-            totalSeconds = savedSeconds;
-            totalMs = savedSeconds * 1000L;
+        if (TimerService.active) {
+            totalSeconds = TimerService.totalSeconds;
+            totalMs = TimerService.totalMs;
+        } else {
+            // Fresh app launch: cycle counter starts from zero.
+            TimerService.cycleCount = 0;
+            if (savedSeconds >= 1 && savedSeconds <= 999) {
+                totalSeconds = savedSeconds;
+                totalMs = savedSeconds * 1000L;
+            }
+            TimerService.nextSeconds = totalSeconds;
         }
-        createNotificationChannel();
         requestNotificationPermissionIfNeeded();
         buildUi();
         updateDisplay(totalMs);
+        syncUi();
     }
 
     private void buildUi() {
@@ -174,7 +128,7 @@ public class MainActivity extends Activity {
         root.addView(progressBar, progressParams);
 
         cycleView = new TextView(this);
-        cycleView.setText("循環次數：0");
+        cycleView.setText("循環次數：" + TimerService.cycleCount);
         cycleView.setTextSize(22);
         cycleView.setTypeface(Typeface.DEFAULT_BOLD);
         cycleView.setTextColor(Color.rgb(67, 20, 7));
@@ -211,14 +165,17 @@ public class MainActivity extends Activity {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void afterTextChanged(Editable s) {
-                if (running || alerting) return;
                 int seconds = parseInputSeconds();
                 if (seconds > 0) {
-                    totalSeconds = seconds;
-                    totalMs = seconds * 1000L;
                     saveSeconds(seconds);
-                    progressBar.setMax((int) totalMs);
-                    updateDisplay(totalMs);
+                    // Used from the next cycle if a countdown is running.
+                    TimerService.nextSeconds = seconds;
+                    if (!TimerService.active) {
+                        totalSeconds = seconds;
+                        totalMs = seconds * 1000L;
+                        progressBar.setMax((int) totalMs);
+                        updateDisplay(totalMs);
+                    }
                 }
             }
         });
@@ -238,7 +195,7 @@ public class MainActivity extends Activity {
         startButtonBg.setCornerRadius(dp(999));
         startButton.setBackground(startButtonBg);
         startButton.setOnClickListener(v -> {
-            if (running || alerting) {
+            if (TimerService.active) {
                 closeApp();
             } else {
                 startCountdown();
@@ -325,7 +282,7 @@ public class MainActivity extends Activity {
         osdView.setVisibility(View.GONE);
         mainView.setVisibility(View.VISIBLE);
         setSystemBarsVisible(true);
-        if (!running && !alerting) {
+        if (!TimerService.active) {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
     }
@@ -390,38 +347,30 @@ public class MainActivity extends Activity {
             secondsInput.requestFocus();
             return;
         }
-        startWithSeconds(seconds);
-    }
-
-    private void startWithSeconds(int seconds) {
-        stopAlert();
-        handler.removeCallbacks(tick);
         totalSeconds = seconds;
         totalMs = seconds * 1000L;
         saveSeconds(seconds);
-        if (!String.valueOf(seconds).equals(secondsInput.getText().toString())) {
-            secondsInput.setText(String.valueOf(seconds));
-        }
-        running = true;
-        endAtElapsed = SystemClock.elapsedRealtime() + totalMs;
+        TimerService.nextSeconds = seconds;
+        Intent intent = new Intent(this, TimerService.class);
+        intent.setAction(TimerService.ACTION_START);
+        intent.putExtra(TimerService.EXTRA_SECONDS, seconds);
+        startForegroundService(intent);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setSecondsColor(Color.rgb(234, 88, 12));
         startButton.setText("結束程式");
         startButtonBg.setColor(Color.rgb(220, 38, 38));
         progressBar.setMax((int) totalMs);
         updateDisplay(totalMs);
-        handler.post(tick);
     }
 
     private void resetCountdown() {
-        stopAlert();
-        handler.removeCallbacks(tick);
-        running = false;
+        stopService(new Intent(this, TimerService.class));
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         int seconds = parseInputSeconds();
         if (seconds > 0) {
             totalSeconds = seconds;
             totalMs = seconds * 1000L;
+            TimerService.nextSeconds = seconds;
         }
         setSecondsColor(Color.rgb(234, 88, 12));
         startButton.setText("開始倒數");
@@ -430,41 +379,34 @@ public class MainActivity extends Activity {
         updateDisplay(totalMs);
     }
 
-    private void finishCountdown() {
-        running = false;
-        alerting = true;
-        alertCount = 0;
-        updateDisplay(0L);
-        setSecondsColor(Color.rgb(220, 38, 38));
-        startButton.setText("結束程式");
-        startButtonBg.setColor(Color.rgb(220, 38, 38));
-        Toast.makeText(this, "時間到！", Toast.LENGTH_SHORT).show();
-        handler.post(notificationLoop);
-    }
-
     private void closeApp() {
-        stopAlert();
-        handler.removeCallbacks(tick);
-        running = false;
+        stopService(new Intent(this, TimerService.class));
         finishAndRemoveTask();
     }
 
-    private void stopAlert() {
-        if (!alerting) return;
-        alerting = false;
-        handler.removeCallbacks(notificationLoop);
-        handler.removeCallbacks(restartAfterAlert);
-        try {
-            if (toneGenerator != null) toneGenerator.stopTone();
-        } catch (RuntimeException ignored) {
+    private void syncUi() {
+        if (cycleView != null) {
+            cycleView.setText("循環次數：" + TimerService.cycleCount);
         }
-        if (vibrator != null) vibrator.cancel();
-        NotificationManager manager =
-                (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (manager != null) {
-            for (int i = 0; i < NOTIFICATION_COUNT; i++) {
-                manager.cancel(NOTIFICATION_ID + i);
+        if (TimerService.active) {
+            totalSeconds = TimerService.totalSeconds;
+            totalMs = TimerService.totalMs;
+            progressBar.setMax((int) totalMs);
+            startButton.setText("結束程式");
+            startButtonBg.setColor(Color.rgb(220, 38, 38));
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            if (TimerService.alerting) {
+                setSecondsColor(Color.rgb(220, 38, 38));
+                updateDisplay(0L);
+            } else {
+                setSecondsColor(Color.rgb(234, 88, 12));
+                long remaining = TimerService.endAtElapsed
+                        - SystemClock.elapsedRealtime();
+                updateDisplay(Math.max(0L, remaining));
             }
+        } else {
+            startButton.setText("開始倒數");
+            startButtonBg.setColor(Color.rgb(249, 115, 22));
         }
     }
 
@@ -474,62 +416,6 @@ public class MainActivity extends Activity {
         secondsView.setText(String.valueOf(shown));
         if (osdSecondsView != null) osdSecondsView.setText(String.valueOf(shown));
         progressBar.setProgress((int) Math.max(0L, Math.min(totalMs, remainingMs)));
-    }
-
-    private void beepOnce() {
-        try {
-            if (toneGenerator == null) {
-                toneGenerator = new ToneGenerator(AudioManager.STREAM_ALARM, 100);
-            }
-            toneGenerator.startTone(ToneGenerator.TONE_PROP_BEEP2, 420);
-        } catch (RuntimeException ignored) {
-            // Vibration and notification still alert the user if sound is unavailable.
-        }
-    }
-
-    private void vibrateOnce() {
-        vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
-        if (vibrator == null || !vibrator.hasVibrator()) return;
-        vibrator.vibrate(VibrationEffect.createOneShot(
-                250L, VibrationEffect.DEFAULT_AMPLITUDE));
-    }
-
-    private void createNotificationChannel() {
-        NotificationManager manager =
-                (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (manager == null) return;
-        NotificationChannel channel = new NotificationChannel(
-                CHANNEL_ID, "倒數結束", NotificationManager.IMPORTANCE_HIGH);
-        channel.setDescription("倒數到 0 時每 0.5 秒通知一次，共 6 次");
-        channel.enableVibration(true);
-        manager.createNotificationChannel(channel);
-    }
-
-    private void showNotification(int index) {
-        NotificationManager manager =
-                (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (manager == null) return;
-        if (Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
-            return;
-        }
-        Intent intent = new Intent(this, MainActivity.class);
-        intent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent pendingIntent = PendingIntent.getActivity(
-                this, 0, intent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification notification = new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-                .setContentTitle("時間到！（" + index + "/" + NOTIFICATION_COUNT + "）")
-                .setContentText(totalSeconds + " 秒倒數結束，第 "
-                        + NOTIFICATION_COUNT + " 次通知後重新開始倒數")
-                .setOnlyAlertOnce(false)
-                .setContentIntent(pendingIntent)
-                .setAutoCancel(true)
-                .setCategory(Notification.CATEGORY_ALARM)
-                .build();
-        manager.notify(NOTIFICATION_ID + index - 1, notification);
     }
 
     private void requestNotificationPermissionIfNeeded() {
@@ -553,13 +439,23 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        handler.removeCallbacks(uiTick);
+        handler.post(uiTick);
+    }
+
+    @Override
+    protected void onPause() {
+        // Only the UI polling stops; TimerService keeps counting
+        // with the screen off.
+        handler.removeCallbacks(uiTick);
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
-        stopAlert();
         handler.removeCallbacksAndMessages(null);
-        if (toneGenerator != null) {
-            toneGenerator.release();
-            toneGenerator = null;
-        }
         super.onDestroy();
     }
 }
